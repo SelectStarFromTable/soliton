@@ -1,0 +1,16 @@
+{
+  "name": "soliton",
+  "version": "1.0.0",
+  "description": "Interactive 2D wave-interference and resonant chime instrument",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "dev": "node scripts/dev.mjs",
+    "build": "node scripts/build.mjs",
+    "preview": "node scripts/dev.mjs --dir dist --port 4173",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "engines": {
+    "node": ">=20"
+  }
+}
