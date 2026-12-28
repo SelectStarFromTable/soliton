@@ -334,6 +334,9 @@ export function initControls({
       setSettingsOpen(false);
     }
 
+    // Wake iPadOS/iOS Safari if AudioContext was interrupted or suspended
+    synth.ensureRunning();
+
     canvas.setPointerCapture(e.pointerId);
     activePointerId = e.pointerId;
     const pos = toNorm(e);
@@ -435,6 +438,12 @@ export function initControls({
 
   canvas.addEventListener('pointerup', finishPointer);
   canvas.addEventListener('pointercancel', finishPointer);
+  canvas.addEventListener('touchend', () => synth.ensureRunning(), { passive: true });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+      synth.ensureRunning();
+    }
+  });
   canvas.addEventListener('pointerleave', () => {
     uiState.pointer.visible = false;
     uiState.hoveredChimeId = null;

@@ -13,6 +13,44 @@ export const TIMBRES = [
   { id: 'glass', name: 'Glass Harmonica' },
 ];
 
+/**
+ * Build a tiny spec-compliant silent 8kHz 8-bit mono PCM WAV data URI (0.1s).
+ * Playing an unmuted silent <audio playsinline> element inside a user gesture
+ * promotes iPadOS/iOS Safari's audio session from Ambient (muted by Silent Mode)
+ * to Playback so Web Audio is audible even when Control Center Silent Mode is on.
+ */
+export function createSilentWavDataUri() {
+  const sampleRate = 8000;
+  const numSamples = 800; // 0.1 seconds
+  const buf = new Uint8Array(44 + numSamples);
+  const view = new DataView(buf.buffer);
+
+  const writeStr = (offset, str) => {
+    for (let i = 0; i < str.length; i++) buf[offset + i] = str.charCodeAt(i);
+  };
+
+  writeStr(0, 'RIFF');
+  view.setUint32(4, 36 + numSamples, true);
+  writeStr(8, 'WAVE');
+  writeStr(12, 'fmt ');
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate, true); // byte rate
+  view.setUint16(32, 1, true); // block align
+  view.setUint16(34, 8, true); // bits per sample
+  writeStr(36, 'data');
+  view.setUint32(40, numSamples, true);
+  buf.fill(0x80, 44); // 0x80 is exact silence in unsigned 8-bit PCM
+
+  let binary = '';
+  for (let i = 0; i < buf.length; i++) {
+    binary += String.fromCharCode(buf[i]);
+  }
+  return `data:audio/wav;base64,${btoa(binary)}`;
+}
+
 export class SynthEngine {
   constructor() {
     /** @type {AudioContext | null} */
@@ -29,6 +67,8 @@ export class SynthEngine {
     this.wetBus = null;
     /** @type {DynamicsCompressorNode | null} */
     this.compressor = null;
+    /** @type {HTMLAudioElement | null} */
+    this.iosUnlockAudio = null;
 
     /** @type {Array<{ endTime: number, choke: (now: number) => void }>} */
     this.activeVoices = [];
@@ -36,29 +76,117 @@ export class SynthEngine {
   }
 
   /**
+   * Switch iPadOS/iOS Safari into the Playback audio session synchronously inside
+   * a user gesture so Web Audio is audible even with Silent Mode enabled.
+   */
+  _promoteIOSPlaybackSession() {
+    try {
+      if (typeof navigator !== 'undefined' && navigator.audioSession) {
+        navigator.audioSession.type = 'playback';
+      }
+    } catch {
+      // Ignore on browsers without AudioSession API
+    }
+
+    if (typeof document === 'undefined') return;
+
+    try {
+      if (!this.iosUnlockAudio) {
+        const el = document.createElement('audio');
+        el.setAttribute('playsinline', '');
+        el.setAttribute('webkit-playsinline', '');
+        el.playsInline = true;
+        el.loop = true;
+        el.muted = false; // Must be unmuted for iOS to promote AVAudioSession
+        el.preload = 'auto';
+        el.src = createSilentWavDataUri();
+        this.iosUnlockAudio = el;
+      }
+      const playPromise = this.iosUnlockAudio.play();
+      if (playPromise && typeof playPromise.catch === 'function') {
+        playPromise.catch(() => {
+          // Safe fallback if browser restricts <audio> playback
+        });
+      }
+    } catch {
+      // Ignore in non-DOM or restricted environments
+    }
+  }
+
+  /**
+   * Play a 1-sample silent Web Audio buffer synchronously inside a user gesture
+   * to force WebKit's audio hardware thread awake.
+   */
+  _playSilentUnlockBuffer() {
+    const ctx = this.ctx;
+    if (!ctx) return;
+    try {
+      const buffer = ctx.createBuffer(1, 1, 22050);
+      const src = ctx.createBufferSource();
+      src.buffer = buffer;
+      src.connect(ctx.destination);
+      src.start(0);
+    } catch {
+      // Non-fatal
+    }
+  }
+
+  /**
    * Unlock and enable Web Audio from an explicit user gesture.
+   * Performs all Safari/iPadOS unlock steps synchronously before awaiting resume().
    * @returns {Promise<boolean>}
    */
   async enable() {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return false;
 
+    // 1. Synchronously switch iPadOS/iOS to Playback session inside the tap gesture
+    this._promoteIOSPlaybackSession();
+
+    // 2. Synchronously create AudioContext if needed
     if (!this.ctx) {
       this.ctx = new AudioCtx();
       this._buildMasterGraph();
     }
 
-    if (this.ctx.state === 'suspended') {
-      await this.ctx.resume();
+    // 3. Synchronously kick WebKit audio hardware with a 1-sample silent buffer
+    this._playSilentUnlockBuffer();
+
+    // 4. Synchronously invoke resume() for both 'suspended' and Safari's 'interrupted' states
+    let resumePromise = null;
+    if (this.ctx.state !== 'running') {
+      resumePromise = this.ctx.resume();
     }
 
     this.enabled = true;
-    if (this.masterGain && this.ctx) {
-      const now = this.ctx.currentTime;
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setTargetAtTime(this.volume, now, 0.03);
+    this._rampMasterGain(this.volume, 0.03);
+
+    if (resumePromise) {
+      try {
+        await resumePromise;
+      } catch {
+        // Keep enabled flag so ensureRunning() can retry on next touch
+      }
     }
-    return true;
+
+    // Re-apply gain once running in case currentTime was 0 before resume completed
+    if (this.enabled && this.ctx.state === 'running') {
+      this._rampMasterGain(this.volume, 0.02);
+    }
+    return this.ctx.state === 'running';
+  }
+
+  /**
+   * Recover an enabled AudioContext if iPadOS/Safari suspended or interrupted it
+   * (e.g., after backgrounding, Control Center, or Bluetooth routing changes).
+   */
+  ensureRunning() {
+    if (!this.enabled || !this.ctx) return;
+    if (this.ctx.state !== 'running') {
+      this._promoteIOSPlaybackSession();
+      this._playSilentUnlockBuffer();
+      this.ctx.resume().catch(() => {});
+    }
   }
 
   /**
@@ -66,11 +194,29 @@ export class SynthEngine {
    */
   disable() {
     this.enabled = false;
-    if (this.masterGain && this.ctx) {
-      const now = this.ctx.currentTime;
-      this.masterGain.gain.cancelScheduledValues(now);
-      this.masterGain.gain.setTargetAtTime(0.0001, now, 0.04);
+    this._rampMasterGain(0.0001, 0.04);
+    if (this.iosUnlockAudio) {
+      try {
+        this.iosUnlockAudio.pause();
+      } catch {
+        // Ignore
+      }
     }
+  }
+
+  /**
+   * WebKit-safe anchored linear gain ramp.
+   * @param {number} target
+   * @param {number} durationSec
+   */
+  _rampMasterGain(target, durationSec) {
+    if (!this.masterGain || !this.ctx) return;
+    const now = this.ctx.currentTime;
+    const param = this.masterGain.gain;
+    const current = Math.max(0.0001, param.value);
+    param.cancelScheduledValues(now);
+    param.setValueAtTime(current, now);
+    param.linearRampToValueAtTime(target, now + durationSec);
   }
 
   /**
@@ -82,7 +228,8 @@ export class SynthEngine {
       this.disable();
       return false;
     }
-    return this.enable();
+    await this.enable();
+    return this.enabled;
   }
 
   /**
@@ -110,7 +257,7 @@ export class SynthEngine {
     compressor.release.value = 0.16;
 
     const masterGain = ctx.createGain();
-    masterGain.gain.value = 0.0001;
+    masterGain.gain.value = this.volume;
 
     const dryBus = ctx.createGain();
     dryBus.gain.value = 0.84;

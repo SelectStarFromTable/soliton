@@ -5,6 +5,7 @@ import { WaveField } from '../src/sim/waveField.js';
 import { AcousticWorld } from '../src/sim/entities.js';
 import { PRESETS } from '../src/sim/presets.js';
 import { SCALES, getScaleNote, MAX_DEGREE } from '../src/audio/scales.js';
+import { createSilentWavDataUri } from '../src/audio/synthEngine.js';
 
 test('WaveField stays numerically stable over 600 steps at maximum speed and minimal damping', () => {
   const wf = new WaveField(1280, 720, 12000);
@@ -90,5 +91,24 @@ test('All four presets construct valid mirrors, emitters, and chimes without err
       world.update(1 / 60);
     }
     assert.ok(Number.isFinite(wf.getEnergyRMS()));
+  }
+});
+
+test('createSilentWavDataUri emits a valid 8kHz mono silent PCM WAV', () => {
+  const uri = createSilentWavDataUri();
+  assert.ok(uri.startsWith('data:audio/wav;base64,'));
+  const bytes = Buffer.from(uri.slice('data:audio/wav;base64,'.length), 'base64');
+  assert.equal(bytes.length, 844);
+  assert.equal(bytes.subarray(0, 4).toString('ascii'), 'RIFF');
+  assert.equal(bytes.readUInt32LE(4), 836);
+  assert.equal(bytes.subarray(8, 12).toString('ascii'), 'WAVE');
+  assert.equal(bytes.subarray(12, 16).toString('ascii'), 'fmt ');
+  assert.equal(bytes.readUInt16LE(20), 1); // PCM
+  assert.equal(bytes.readUInt16LE(22), 1); // mono
+  assert.equal(bytes.readUInt32LE(24), 8000); // sampleRate
+  assert.equal(bytes.subarray(36, 40).toString('ascii'), 'data');
+  assert.equal(bytes.readUInt32LE(40), 800);
+  for (let i = 44; i < bytes.length; i++) {
+    assert.equal(bytes[i], 0x80);
   }
 });
